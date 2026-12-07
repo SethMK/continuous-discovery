@@ -1,0 +1,46 @@
+{
+  "name": "discovery-error-reporter",
+  "nodes": [
+    {
+      "id": "trigger",
+      "name": "Any discovery workflow failed",
+      "type": "n8n-nodes-base.errorTrigger",
+      "typeVersion": 1,
+      "position": [0, 0],
+      "parameters": {}
+    },
+    {
+      "id": "report",
+      "name": "POST to Worker run log",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [300, 0],
+      "parameters": {
+        "method": "POST",
+        "url": "https://discovery-api.sethsendom.com/api/runs/ingest",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "X-Ingest-Secret", "value": "={{ $env.N8N_INGEST_SECRET }}" }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "json",
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ workflow: $json.workflow?.name, workflow_id: $json.workflow?.id, execution_id: $json.execution?.id, node: $json.execution?.lastNodeExecuted, message: $json.execution?.error?.description || $json.execution?.error?.message, occurred_at: $now.toISO() }) }}",
+        "options": {}
+      }
+    }
+  ],
+  "connections": {
+    "Any discovery workflow failed": {
+      "main": [[{ "node": "POST to Worker run log", "type": "main", "index": 0 }]]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Europe/Warsaw",
+    "saveDataSuccessExecution": "all",
+    "saveDataErrorExecution": "all"
+  }
+}

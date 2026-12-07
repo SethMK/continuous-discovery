@@ -1,0 +1,213 @@
+{
+  "name": "community-feedback-scanner",
+  "nodes": [
+    {
+      "id": "trigger",
+      "name": "Weekly cron",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.3,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "0 7 * * 0"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "getcfg",
+      "name": "Get config",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [
+        220,
+        0
+      ],
+      "parameters": {
+        "url": "https://discovery-api.sethsendom.com/api/config",
+        "options": {}
+      }
+    },
+    {
+      "id": "buildq",
+      "name": "Build queries",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        440,
+        0
+      ],
+      "parameters": {
+        "language": "javaScript",
+        "jsCode": "const cfg = ($input.first().json.config) || {};\nconst buckets = cfg.discourse_query_buckets || {};\nconst after = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);\nconst base = 'https://community.n8n.io/search.json';\nconst out = [];\nfor (const signal_type of Object.keys(buckets)) {\n  for (const kw of buckets[signal_type]) {\n    const kwPart = /\\s/.test(kw) ? '\"' + kw + '\"' : kw;\n    const q = kwPart + ' order:latest after:' + after;\n    out.push({ json: { signal_type, keyword: kw, q_url: base + '?q=' + encodeURIComponent(q) } });\n  }\n}\nconsole.log('community-feedback-scanner: built ' + out.length + ' queries (after ' + after + ')');\nreturn out;"
+      }
+    },
+    {
+      "id": "search",
+      "name": "Discourse search",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [
+        660,
+        0
+      ],
+      "parameters": {
+        "url": "={{ $json.q_url }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "User-Agent",
+              "value": "n8n-discovery-bot (research project)"
+            }
+          ]
+        },
+        "options": {
+          "response": {
+            "response": {
+              "neverError": true
+            }
+          }
+        }
+      },
+      "onError": "continueRegularOutput",
+      "alwaysOutputData": true
+    },
+    {
+      "id": "score",
+      "name": "Score & dedup",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        880,
+        0
+      ],
+      "parameters": {
+        "language": "javaScript",
+        "jsCode": "const searches = $input.all();\nconst queries = $('Build queries').all();\nconst cfg = ($('Get config').first().json.config) || {};\nconst w = cfg.signal_weights || { reply: 2, like: 1, posts: 0.5, unresolved: 3, recency_30d: 2, recency_90d: 1 };\nconst now = Date.now();\nfunction recency(dateStr) {\n  if (!dateStr) return 0;\n  const days = (now - new Date(dateStr).getTime()) / 86400000;\n  if (days < 30) return w.recency_30d;\n  if (days < 90) return w.recency_90d;\n  return 0;\n}\nconst PRIO = { bug: 3, feature_request: 2, pain: 1, praise: 0 };\nfunction srcIndex(item, fb) {\n  const pi = item && item.pairedItem;\n  if (pi == null) return fb;\n  if (typeof pi === 'number') return pi;\n  if (Array.isArray(pi)) return (pi[0] && pi[0].item != null) ? pi[0].item : fb;\n  if (typeof pi === 'object' && pi.item != null) return pi.item;\n  return fb;\n}\nconst best = new Map();\nfor (let j = 0; j < searches.length; j++) {\n  const idx = srcIndex(searches[j], j);\n  const st = (queries[idx] && queries[idx].json.signal_type) || (queries[j] && queries[j].json.signal_type) || 'pain';\n  const data = searches[j].json || {};\n  if (data.error || !Array.isArray(data.topics) || !Array.isArray(data.posts)) continue;\n  const topicById = new Map();\n  for (const t of data.topics) topicById.set(t.id, t);\n  for (const p of data.posts) {\n    const t = topicById.get(p.topic_id);\n    if (!t) continue;\n    const reply = t.reply_count || 0;\n    const posts = t.posts_count || 0;\n    const like = p.like_count || 0;\n    const resolved = !!t.has_accepted_answer;\n    const unresolvedBonus = ((st === 'pain' || st === 'bug') && !resolved) ? w.unresolved : 0;\n    const score = w.reply * reply + w.like * like + w.posts * posts + unresolvedBonus + recency(t.last_posted_at || t.created_at);\n    const row = {\n      topic_id: t.id,\n      signal_type: st,\n      signal_score: Math.round(score * 100) / 100,\n      reply_count: reply,\n      like_count: like,\n      posts_count: posts,\n      has_accepted_answer: resolved ? 1 : 0,\n      title: t.title || null,\n      blurb: (p.blurb || '').slice(0, 300),\n      url: 'https://community.n8n.io/t/' + (t.slug || 'topic') + '/' + t.id,\n      category_id: (t.category_id === undefined ? null : t.category_id),\n      tags: Array.isArray(t.tags) ? t.tags : [],\n      last_posted_at: t.last_posted_at || null,\n      created_at: t.created_at || null,\n      harvested_at: new Date().toISOString().slice(0, 10),\n    };\n    const prev = best.get(t.id);\n    const better = !prev || row.signal_score > prev.signal_score + 0.01 ||\n      (Math.abs(row.signal_score - prev.signal_score) <= 0.01 && PRIO[st] > (PRIO[prev.signal_type] || 0));\n    if (better) best.set(t.id, row);\n  }\n}\nconst rows = Array.from(best.values());\nconst dist = {};\nfor (const r of rows) dist[r.signal_type] = (dist[r.signal_type] || 0) + 1;\nconsole.log('community-feedback-scanner: ' + rows.length + ' unique topics, by type ' + JSON.stringify(dist));\nreturn [{ json: { signals: rows } }];"
+      }
+    },
+    {
+      "id": "post",
+      "name": "POST signals",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [
+        1100,
+        0
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "https://discovery-api.sethsendom.com/api/signals/ingest",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Ingest-Secret",
+              "value": "={{ $env.N8N_INGEST_SECRET }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "json",
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json) }}",
+        "options": {}
+      }
+    },
+    {
+      "id": "ab43cff0-7f79-461a-8869-5ae91679c7b2",
+      "name": "Manual run",
+      "type": "n8n-nodes-base.executeWorkflowTrigger",
+      "typeVersion": 1.1,
+      "position": [
+        0,
+        200
+      ],
+      "parameters": {
+        "inputSource": "passthrough"
+      }
+    }
+  ],
+  "connections": {
+    "Weekly cron": {
+      "main": [
+        [
+          {
+            "node": "Get config",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Manual run": {
+      "main": [
+        [
+          {
+            "node": "Get config",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get config": {
+      "main": [
+        [
+          {
+            "node": "Build queries",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build queries": {
+      "main": [
+        [
+          {
+            "node": "Discourse search",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Discourse search": {
+      "main": [
+        [
+          {
+            "node": "Score & dedup",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Score & dedup": {
+      "main": [
+        [
+          {
+            "node": "POST signals",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Europe/Warsaw",
+    "saveDataSuccessExecution": "all",
+    "saveDataErrorExecution": "all"
+  }
+}

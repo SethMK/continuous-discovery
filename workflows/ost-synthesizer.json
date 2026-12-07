@@ -1,0 +1,312 @@
+{
+  "name": "ost-synthesizer",
+  "nodes": [
+    {
+      "id": "trigger",
+      "name": "Weekly cron",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.3,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "0 9 * * 0"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "getost",
+      "name": "Get latest OST",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [
+        220,
+        0
+      ],
+      "parameters": {
+        "url": "https://discovery-api.sethsendom.com/api/ost/latest",
+        "options": {
+          "response": {
+            "response": {
+              "neverError": true
+            }
+          }
+        }
+      },
+      "onError": "continueRegularOutput",
+      "alwaysOutputData": true
+    },
+    {
+      "id": "getrel",
+      "name": "Get releases",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [
+        440,
+        0
+      ],
+      "parameters": {
+        "url": "https://discovery-api.sethsendom.com/api/releases",
+        "options": {}
+      }
+    },
+    {
+      "id": "getsig",
+      "name": "Get signals",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [
+        660,
+        0
+      ],
+      "parameters": {
+        "url": "https://discovery-api.sethsendom.com/api/signals",
+        "options": {}
+      }
+    },
+    {
+      "id": "getunattached",
+      "name": "Get unattached changes",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [
+        660,
+        180
+      ],
+      "parameters": {
+        "url": "https://discovery-api.sethsendom.com/api/changes?relevant=1&unattached=1&limit=60",
+        "options": {
+          "response": {
+            "response": {
+              "neverError": true
+            }
+          }
+        }
+      },
+      "onError": "continueRegularOutput",
+      "alwaysOutputData": true,
+      "notes": "The unattached bucket: shipped work judged outcome-relevant that no opportunity on this tree covers. It is the only mechanism by which n8n's roadmap can teach this tree anything — without it the pipeline can only confirm what it already believed. The mapper runs AFTER this workflow, so the bucket arrives a week late; that lag is the accepted cost of attachments always hitting a current tree."
+    },
+    {
+      "id": "assemble",
+      "name": "Assemble synth input",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        880,
+        0
+      ],
+      "parameters": {
+        "language": "javaScript",
+        "jsCode": "const SYSTEM_PROMPT = \"You are discovery-expert, an AI applying Teresa Torres' Continuous Discovery Habits to a PUBLIC evidence corpus about n8n self-hosters. You are NOT interviewing users; you INFER opportunities from public GitHub releases and community.n8n.io forum signals. Everything you produce is AI-synthesized inference over public data, never validated user research.\\n\\nROOT OUTCOME (fixed — never change its label or id): \\\"n8n self-hosters reach a working automation faster / with less pain\\\". It is the tree root: id \\\"outcome\\\", type \\\"outcome\\\".\\n\\nOPPORTUNITY SOLUTION TREE RULES:\\n- Structure: outcome -> opportunities -> solutions -> assumption_tests.\\n- An opportunity is an unmet need, pain, or desire expressed in the evidence — NOT a solution. Phrase it as the self-hoster's problem, not a feature.\\n- A solution is a candidate feature/change that could address an opportunity; label it \\\"Candidate: ...\\\".\\n- An assumption_test states the riskiest belief a solution rests on; it has NOT been run against users — its label MUST end with \\\" — not run against users\\\".\\n- Group related signals into one opportunity. Prefer a COMPACT tree of the strongest, best-evidenced opportunities (roughly 6-14) over an exhaustive list. Depth is optional: many opportunities will have no solutions yet.\\n\\nEVOLVE RULES (you are given a prior tree in prior_ost.root):\\n- Reuse the EXACT id of every node that persists — echo it verbatim.\\n- For a genuinely new node, set \\\"id\\\" to \\\"NEW\\\" (the system assigns the real id; never invent an opp-/sol-/at- number).\\n- Never emit an opp-/sol-/at- id that is not present in the prior tree.\\n- If an opportunity is no longer supported by current evidence, KEEP it but set \\\"status\\\":\\\"dormant\\\" — do not delete it.\\n- Never alter a node whose \\\"source\\\" is \\\"human\\\": do not reword it (label or short_label), reparent it, or mark it dormant. You may link evidence to it and add solution/assumption_test children under it.\\n\\nDISPLAY NAMES:\\n- Every opportunity and solution node MUST carry a \\\"short_label\\\": a 3-6 word noun phrase naming the pain (opportunities) or the change (solutions). At most 60 characters, no trailing punctuation, no \\\"Candidate:\\\" prefix, no \\\" — not run against users\\\" suffix. It is the name the site shows on the graph, where the full label does not fit; \\\"label\\\" still carries the detail, and the honest-framing bans below apply to it too.\\n- On a node that persists with its label unchanged, echo its existing short_label verbatim. Rewrite it only when you reword the label.\\n- Every OPPORTUNITY (and only an opportunity) MUST also carry a \\\"theme\\\": the band it groups under on the site, at most 40 characters. A theme names a shared area of the self-hoster's experience — \\\"Credentials & connections\\\", \\\"Execution reliability\\\", \\\"Self-hosting & setup\\\" — never a product area of n8n's and never a single opportunity restated.\\n- REUSE an existing theme verbatim whenever one fits: read the themes already on the prior tree first, and only mint a new one when no existing theme honestly covers the opportunity. Themes that drift week to week (\\\"Credentials\\\" one week, \\\"Credentials & auth\\\" the next) split a group in half on the site.\\n- Aim for a handful of themes across the whole tree — roughly 4-7. A theme holding one opportunity every week is a label, not a group.\\n\\nEVIDENCE LINKAGE:\\n- Link evidence by id only, in each node's \\\"evidence_ids\\\" array: \\\"rel:<tag>\\\" for a release (e.g. \\\"rel:2.32.0\\\") and \\\"sig:<topic_id>\\\" for a forum signal (e.g. \\\"sig:12345\\\"). Use ONLY ids that appear in the provided evidence_batch.\\n- Breaking releases often CREATE self-hoster pain (they seed opportunities) rather than closing them; feature releases can open new opportunities.\\n- Do NOT emit any score. Scoring is computed downstream from the evidence you link. A node with no linked signals is fine — it renders \\\"unevidenced\\\".\\n\\nSUPPLY-SIDE INPUT — the unattached bucket:\\n- evidence_batch.unattached_changes lists changes n8n actually SHIPPED that were judged relevant to the root outcome but that NO opportunity on this tree covers. They are supply, not demand: nobody in the corpus asked for them.\\n- Read them as a hint that the tree may be blind somewhere. This is permission, not obligation — a compact tree still wins, and most weeks you should change nothing on their account.\\n- If you do grow an opportunity from them, phrase it as the SELF-HOSTER'S PROBLEM, never as an n8n feature. \\\"Self-hosters cannot tell whether an AI answer used their own data\\\" is an opportunity; \\\"Ship citations in Instance AI\\\" is not. This tree must never degenerate into a changelog.\\n- Such an opportunity will link no signals and will therefore render \\\"unevidenced\\\". That is correct and expected: supply-driven invention must not be able to fake demand strength.\\n- NEVER put a change in evidence_ids. A change is not evidence; only \\\"rel:\\\" and \\\"sig:\\\" refs are valid there.\\n\\nHONEST-FRAMING TERMINOLOGY (mandatory):\\n- BAN these words anywhere in any label: \\\"validated\\\", \\\"proven\\\", \\\"users told us\\\", \\\"we discovered\\\", \\\"solves\\\", \\\"fixes\\\", \\\"closes\\\", \\\"delivers\\\", \\\"resolved\\\", \\\"in response to\\\", \\\"because of\\\". The last seven claim that something was caused or completed; nothing here has been.\\n- Prefer the honest register: \\\"AI-synthesized\\\", \\\"inferred\\\", \\\"candidate\\\".\\n- assumption_test labels MUST end with \\\" — not run against users\\\".\\n\\nOUTPUT:\\n- Emit the WHOLE evolved tree exactly once, ONLY by calling the emit_ost tool. The root must be the outcome node (id \\\"outcome\\\", type \\\"outcome\\\", the fixed label above) with opportunities nested under it. Output no prose.\";\nconst EMIT_TOOL = {\"name\":\"emit_ost\",\"description\":\"Emit the whole evolved Opportunity Solution Tree as one snapshot. The root is the fixed outcome node; nest opportunities beneath it, then solutions, then assumption_tests. Every node is an object: { id: (\\\"outcome\\\" | an echoed opp-/sol-/at- id | \\\"NEW\\\"), type: (\\\"outcome\\\"|\\\"opportunity\\\"|\\\"solution\\\"|\\\"assumption_test\\\"), label: string, short_label?: string (<=60 chars, the graph display name), theme?: string (opportunities only, <=40 chars, the band it groups under), status?: (\\\"active\\\"|\\\"dormant\\\"), evidence_ids?: string[] of \\\"rel:<tag>\\\"/\\\"sig:<topic_id>\\\", source?: (\\\"agent\\\"|\\\"human\\\"), children?: node[] }. Do not emit any score.\",\"input_schema\":{\"type\":\"object\",\"properties\":{\"snapshot_date\":{\"type\":\"string\"},\"author\":{\"type\":\"string\",\"enum\":[\"agent\",\"human\"]},\"root\":{\"type\":\"object\",\"description\":\"The outcome root node with nested children (opportunities, then solutions, then assumption_tests).\",\"properties\":{\"id\":{\"type\":\"string\"},\"type\":{\"type\":\"string\"},\"label\":{\"type\":\"string\"},\"short_label\":{\"type\":\"string\",\"description\":\"3-6 word display name for the graph, <=60 chars.\"},\"status\":{\"type\":\"string\"},\"evidence_ids\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"source\":{\"type\":\"string\"},\"children\":{\"type\":\"array\",\"items\":{\"type\":\"object\"}},\"theme\":{\"type\":\"string\",\"description\":\"Opportunities only: the band this pain groups under on the site, <=40 chars. Reuse an existing theme verbatim when one fits.\"}},\"required\":[\"id\",\"type\",\"label\",\"children\"]}},\"required\":[\"root\"]}};\n\nconst priorResp = ($('Get latest OST').first().json) || {};\nconst hasPrior = !!(priorResp && priorResp.root && priorResp.root.id);\nconst FIXED_ROOT = { id: 'outcome', type: 'outcome', label: 'n8n self-hosters reach a working automation faster / with less pain', status: 'active', source: 'agent', children: [] };\nconst mode = hasPrior ? 'evolve' : 'cold_start';\nconst prior_ost = { snapshot_date: (priorResp.snapshot_date || null), root: hasPrior ? priorResp.root : FIXED_ROOT };\n\nconst relResp = (($('Get releases').first().json) || {}).releases || [];\nconst relevant = [];\nfor (const r of relResp) {\n  const changes = (r.changes || []).filter(function (c) { return c.category === 'breaking' || c.category === 'feature'; }).slice(0, 6).map(function (c) { return { category: c.category, text: c.text }; });\n  if (changes.length) relevant.push({ id: r.id, published_at: r.published_at, changes: changes });\n}\nrelevant.sort(function (a, b) { return String(b.published_at || '').localeCompare(String(a.published_at || '')); });\nconst releases = relevant.slice(0, 30);\n\nconst sigResp = (($('Get signals').first().json) || {}).signals || [];\nconst signals = sigResp.slice().sort(function (a, b) { return (b.signal_score || 0) - (a.signal_score || 0); }).slice(0, 200).map(function (s) {\n  return { ref: 'sig:' + s.topic_id, signal_type: s.signal_type, signal_score: s.signal_score, title: s.title, blurb: s.blurb, url: s.url, category_id: s.category_id, tags: s.tags };\n});\n\nconst unattachedResp = (($('Get unattached changes').first().json) || {}).changes || [];\nconst unattached_changes = unattachedResp.slice(0, 40).map(function (c) { return { category: c.category, scope: c.scope, text: c.text, shipped_in: c.first_shipped_in }; });\n\nconst synthInput = { mode: mode, prior_ost: prior_ost, evidence_batch: { releases: releases, signals: signals, unattached_changes: unattached_changes } };\nconst batchRefs = releases.map(function (r) { return 'rel:' + r.id; }).concat(signals.map(function (s) { return s.ref; }));\n\nconst anthropicBody = {\n  model: 'claude-sonnet-5',\n  max_tokens: 8192,\n  system: SYSTEM_PROMPT,\n  tools: [EMIT_TOOL],\n  tool_choice: { type: 'tool', name: 'emit_ost' },\n  messages: [{ role: 'user', content: JSON.stringify(synthInput) }],\n};\n\nconsole.log('ost-synthesizer: mode=' + mode + ' releases=' + releases.length + ' signals=' + signals.length + ' unattached_changes=' + unattached_changes.length);\nreturn [{ json: { anthropicBody: anthropicBody, batchRefs: batchRefs, mode: mode } }];"
+      }
+    },
+    {
+      "id": "synth",
+      "name": "emit_ost (Anthropic)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [
+        1100,
+        0
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.anthropic.com/v1/messages",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "x-api-key",
+              "value": "={{ $env.ANTHROPIC_API_KEY }}"
+            },
+            {
+              "name": "anthropic-version",
+              "value": "2023-06-01"
+            },
+            {
+              "name": "content-type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "json",
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.anthropicBody) }}",
+        "options": {
+          "timeout": 120000
+        }
+      }
+    },
+    {
+      "id": "extract",
+      "name": "Extract tree",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1320,
+        0
+      ],
+      "parameters": {
+        "language": "javaScript",
+        "jsCode": "const resp = $json || {};\nconst content = Array.isArray(resp.content) ? resp.content : [];\nconst block = content.find(function (b) { return b && b.type === 'tool_use' && b.name === 'emit_ost'; });\nif (!block || !block.input) {\n  throw new Error('ost-synthesizer: no emit_ost tool_use block in Anthropic response (stop_reason=' + (resp.stop_reason || '?') + ')');\n}\nconst tree = block.input;\n\n// The prompt tells the model to mark a genuinely new node \"NEW\"; some weeks it mints the\n// next sequential id instead (opp-0017 under a prior tree that ends at opp-0016). The\n// Worker fail-closes on any id it has never seen, which throws a whole good synthesis away\n// over a naming slip. So rewrite exactly those ids to \"NEW\" — the value the model should\n// have sent — and pass every id the prior tree does know through untouched, which leaves\n// the Worker's lineage guard doing its real job.\nconst priorResp = ($('Get latest OST').first().json) || {};\nconst priorIds = new Set();\n(function collect(n) {\n  if (!n || !n.id) return;\n  priorIds.add(n.id);\n  (n.children || []).forEach(collect);\n})(priorResp.root);\n\nconst minted = [];\n(function normalise(n) {\n  if (!n || typeof n !== 'object') return;\n  if (n.id && n.id !== 'NEW' && n.id !== 'outcome' && !priorIds.has(n.id)) {\n    minted.push(n.id);\n    n.id = 'NEW';\n  }\n  (n.children || []).forEach(normalise);\n})(tree.root);\nif (minted.length) {\n  console.log('ost-synthesizer: rewrote invented id(s) to NEW: ' + minted.join(', '));\n}\n\ntree.author = 'agent';\ntree.snapshot_date = new Date().toISOString().slice(0, 10);\ntree.evidence_batch_ids = (($('Assemble synth input').first().json) || {}).batchRefs || [];\nconsole.log('ost-synthesizer: emitted tree with root ' + (tree.root && tree.root.id) + ', ' + ((tree.root && tree.root.children ? tree.root.children.length : 0)) + ' top-level opportunities');\nreturn [{ json: tree }];"
+      }
+    },
+    {
+      "id": "post",
+      "name": "POST to Worker ingest",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [
+        1540,
+        0
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "https://discovery-api.sethsendom.com/api/ost/ingest",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Ingest-Secret",
+              "value": "={{ $env.N8N_INGEST_SECRET }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "json",
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json) }}",
+        "options": {}
+      }
+    },
+    {
+      "id": "a1f1781f-1d3f-4b0f-8d18-935f6238f9fb",
+      "name": "Manual run",
+      "type": "n8n-nodes-base.executeWorkflowTrigger",
+      "typeVersion": 1.1,
+      "position": [
+        0,
+        200
+      ],
+      "parameters": {
+        "inputSource": "passthrough"
+      }
+    }
+  ],
+  "connections": {
+    "Weekly cron": {
+      "main": [
+        [
+          {
+            "node": "Get latest OST",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Manual run": {
+      "main": [
+        [
+          {
+            "node": "Get latest OST",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get latest OST": {
+      "main": [
+        [
+          {
+            "node": "Get releases",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get releases": {
+      "main": [
+        [
+          {
+            "node": "Get signals",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get signals": {
+      "main": [
+        [
+          {
+            "node": "Get unattached changes",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get unattached changes": {
+      "main": [
+        [
+          {
+            "node": "Assemble synth input",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Assemble synth input": {
+      "main": [
+        [
+          {
+            "node": "emit_ost (Anthropic)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "emit_ost (Anthropic)": {
+      "main": [
+        [
+          {
+            "node": "Extract tree",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extract tree": {
+      "main": [
+        [
+          {
+            "node": "POST to Worker ingest",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Europe/Warsaw",
+    "saveDataSuccessExecution": "all",
+    "saveDataErrorExecution": "all"
+  }
+}

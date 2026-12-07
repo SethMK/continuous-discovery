@@ -1,0 +1,309 @@
+{
+  "name": "release-mapper",
+  "nodes": [
+    {
+      "id": "trigger",
+      "name": "Weekly cron",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.3,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "0 10 * * 0"
+            }
+          ]
+        }
+      },
+      "notes": "10:00 Sunday — AFTER ost-synthesizer (09:00). Attachment correctness beats bucket freshness: an attachment pointing at an opportunity the synthesizer has just reworded is a visible wrong answer, whereas the unattached bucket reaching the synthesizer a week late is invisible at this cadence. Do not reorder."
+    },
+    {
+      "id": "getunjudged",
+      "name": "Get unjudged changes",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [
+        220,
+        0
+      ],
+      "parameters": {
+        "url": "https://discovery-api.sethsendom.com/api/changes?relevant=unjudged&limit=120",
+        "options": {}
+      },
+      "notes": "Unjudged only, capped per run: weekly cost stays proportional to new work, not to total history. Backfill is this same workflow executed manually until the queue empties."
+    },
+    {
+      "id": "getost",
+      "name": "Get latest OST",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [
+        440,
+        0
+      ],
+      "parameters": {
+        "url": "https://discovery-api.sethsendom.com/api/ost/latest",
+        "options": {
+          "response": {
+            "response": {
+              "neverError": true
+            }
+          }
+        }
+      },
+      "onError": "continueRegularOutput",
+      "alwaysOutputData": true
+    },
+    {
+      "id": "getsig",
+      "name": "Get signals",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [
+        660,
+        0
+      ],
+      "parameters": {
+        "url": "https://discovery-api.sethsendom.com/api/signals",
+        "options": {}
+      }
+    },
+    {
+      "id": "assemble",
+      "name": "Assemble mapping input",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        880,
+        0
+      ],
+      "parameters": {
+        "language": "javaScript",
+        "jsCode": "const SYSTEM_PROMPT = \"You are release-mapper, judging what n8n shipped against a public-evidence Opportunity Solution Tree about n8n self-hosters. You are NOT claiming causation and you never will: n8n did not read this corpus.\\n\\nROOT OUTCOME (fixed): \\\"n8n self-hosters reach a working automation faster / with less pain\\\".\\n\\nFor EVERY change in changes[] you must return exactly one verdict, keyed by its pr.\\n\\n1. RELEVANCE. relevant=true when a self-hoster could plausibly feel this change while trying to get an automation working — a capability they lacked, a failure they hit, setup/upgrade/credential/execution/monitoring friction. relevant=false for internal refactors, test-only work, telemetry, docs, and anything whose effect a self-hoster could not notice. Most changes are false; be strict rather than generous.\\n\\n2. ATTACHMENT. For a relevant change, set opportunity_id to the ONE opportunity it most plausibly addresses, chosen from opportunities[]. Exactly one, never several. If NO opportunity on the tree fits, OMIT opportunity_id: the change is then UNATTACHED, which is a wanted answer rather than a failure — it is evidence the tree is missing something, and the site reads it that way.\\n\\n3. MATCHED REPORTS. matched_reports lists sig topic_ids from signals[] whose text corresponds to this change. This is a claim of TEXTUAL CORRESPONDENCE ONLY. confidence is:\\n   - \\\"strong\\\": a shared concrete artefact — the same node, the same scope, the same error string, the same setting.\\n   - \\\"plausible\\\": the same problem area, no shared artefact.\\n   Anything weaker than \\\"plausible\\\" is noise: return an EMPTY matched_reports and no confidence, rather than a low-confidence guess. Never list a report you have not actually read a correspondence in.\\n\\n4. CANDIDATE MATCH. Set matched_solution_id ONLY when a candidate in solutions[] describes essentially this change AND your confidence is \\\"strong\\\". This is the site's most damaging possible claim, so the default is to omit it. The system independently verifies that the candidate predates the release and drops the claim if it does not.\\n\\n5. RATIONALE. One line, plain, why this verdict.\\n\\nVOCABULARY (mandatory). A change PLAUSIBLY ADDRESSES an opportunity; it MATCHES AN EARLIER REPORT. BANNED anywhere in your output: \\\"solves\\\", \\\"fixes\\\", \\\"closes\\\", \\\"delivers\\\", \\\"resolved\\\", \\\"in response to\\\", \\\"because of\\\". n8n shipped its own work for its own reasons.\\n\\nOUTPUT: call the emit_change_verdicts tool exactly once, with one verdict per input change. No prose.\";\n\nconst EMIT_TOOL = {\n  name: 'emit_change_verdicts',\n  description: 'Emit one verdict per shipped change: whether it is relevant to the root outcome, which opportunity it plausibly addresses, and which earlier forum reports it matches.',\n  input_schema: {\n    type: 'object',\n    properties: {\n      verdicts: {\n        type: 'array',\n        description: 'Exactly one entry per change in the input, in any order.',\n        items: {\n          type: 'object',\n          properties: {\n            pr: { type: 'string', description: 'The change pr, echoed verbatim.' },\n            relevant: { type: 'boolean', description: 'Could a self-hoster plausibly feel this change while getting an automation working?' },\n            opportunity_id: { type: 'string', description: 'The one opportunity it plausibly addresses. Omit for the unattached bucket.' },\n            matched_reports: { type: 'array', items: { type: 'string' }, description: 'topic_ids of earlier reports this change matches textually. May be empty.' },\n            matched_solution_id: { type: 'string', description: 'A candidate solution this change matches. Strong confidence only; omit otherwise.' },\n            confidence: { type: 'string', enum: ['strong', 'plausible'], description: 'Grade of the matched reports. Omit when matched_reports is empty.' },\n            rationale: { type: 'string', description: 'One line.' }\n          },\n          required: ['pr', 'relevant', 'rationale']\n        }\n      }\n    },\n    required: ['verdicts']\n  }\n};\n\nconst changesResp = ($('Get unjudged changes').first().json) || {};\nconst changes = (changesResp.changes || []).map(function (c) {\n  return { pr: c.pr, category: c.category, scope: c.scope, text: c.text, first_shipped_in: c.first_shipped_in, published_at: c.first_published_at };\n});\nif (!changes.length) {\n  throw new Error('release-mapper: nothing left to judge — the unjudged queue is empty. Backfill is complete.');\n}\n\n// A compact projection of the tree: the mapper attaches to nodes, it does not evolve them.\nconst priorResp = ($('Get latest OST').first().json) || {};\nconst opportunities = [];\nconst solutions = [];\n(function walk(node) {\n  if (!node || typeof node !== 'object') return;\n  if (node.type === 'opportunity') opportunities.push({ id: node.id, label: node.label, short_label: node.short_label, status: node.status || 'active' });\n  if (node.type === 'solution') solutions.push({ id: node.id, label: node.label, first_seen: node.first_seen });\n  (node.children || []).forEach(walk);\n})(priorResp.root);\nif (!opportunities.length) {\n  throw new Error('release-mapper: no opportunities on the tree — nothing to attach to. Has the synthesizer run?');\n}\n\nconst sigResp = (($('Get signals').first().json) || {}).signals || [];\nconst signals = sigResp.slice().sort(function (a, b) { return (b.signal_score || 0) - (a.signal_score || 0); }).slice(0, 120).map(function (s) {\n  return { topic_id: String(s.topic_id), signal_type: s.signal_type, title: s.title, blurb: String(s.blurb || '').slice(0, 200), created_at: s.created_at };\n});\n\nconst mapInput = { changes: changes, opportunities: opportunities, solutions: solutions, signals: signals };\n\nconst anthropicBody = {\n  model: 'claude-sonnet-5',\n  max_tokens: 16000,\n  system: SYSTEM_PROMPT,\n  tools: [EMIT_TOOL],\n  tool_choice: { type: 'tool', name: 'emit_change_verdicts' },\n  messages: [{ role: 'user', content: JSON.stringify(mapInput) }]\n};\n\nconsole.log('release-mapper: judging ' + changes.length + ' changes against ' + opportunities.length + ' opportunities, ' + signals.length + ' signals');\nreturn [{ json: { anthropicBody: anthropicBody, submitted: changes.length } }];"
+      }
+    },
+    {
+      "id": "judge",
+      "name": "emit_change_verdicts (Anthropic)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [
+        1100,
+        0
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.anthropic.com/v1/messages",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "x-api-key",
+              "value": "={{ $env.ANTHROPIC_API_KEY }}"
+            },
+            {
+              "name": "anthropic-version",
+              "value": "2023-06-01"
+            },
+            {
+              "name": "content-type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "json",
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.anthropicBody) }}",
+        "options": {
+          "timeout": 180000
+        }
+      },
+      "notes": "Forced tool use via the raw Messages API — the convenience Anthropic node exposes no tool_choice property, so structured output has to go through HTTP. Same pattern as emit_ost."
+    },
+    {
+      "id": "extract",
+      "name": "Extract verdicts",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1320,
+        0
+      ],
+      "parameters": {
+        "language": "javaScript",
+        "jsCode": "const resp = $json || {};\nif (resp.stop_reason === 'max_tokens') {\n  throw new Error('release-mapper: the model hit max_tokens, so the verdict batch is truncated and unsafe to post. Lower the per-run cap on \"Get unjudged changes\".');\n}\nconst content = Array.isArray(resp.content) ? resp.content : [];\nconst block = content.find(function (b) { return b && b.type === 'tool_use' && b.name === 'emit_change_verdicts'; });\nif (!block || !block.input) {\n  throw new Error('release-mapper: no emit_change_verdicts tool_use block in the Anthropic response (stop_reason=' + (resp.stop_reason || '?') + ')');\n}\n// Forced tool use occasionally hands the array back as a JSON *string*: the model got the\n// encoding wrong, not the content. Recover it rather than discarding a whole batch of\n// judgements — every claim inside is checked by the Worker regardless. A bare undefined\n// (invalid JSON, but what the model writes for an omitted optional) becomes null.\nfunction asVerdicts(raw) {\n  if (Array.isArray(raw)) return raw;\n  if (typeof raw !== 'string') return [];\n  var parsed;\n  try {\n    parsed = JSON.parse(raw.replace(/:\\s*undefined\\b/g, ': null'));\n  } catch (err) {\n    throw new Error('release-mapper: verdicts came back as a string that is not valid JSON — ' + err.message);\n  }\n  console.log('release-mapper: recovered a stringified verdicts array');\n  return Array.isArray(parsed) ? parsed : [];\n}\nconst verdicts = asVerdicts(block.input.verdicts);\nconst submitted = (($('Assemble mapping input').first().json) || {}).submitted || 0;\nif (!verdicts.length) {\n  throw new Error('release-mapper: the model returned no verdicts for ' + submitted + ' changes');\n}\nif (verdicts.length < submitted) {\n  // Not fatal: the unjudged ones simply stay unjudged and come back next run.\n  console.log('release-mapper: WARNING — ' + (submitted - verdicts.length) + ' of ' + submitted + ' changes came back unjudged');\n}\nconsole.log('release-mapper: ' + verdicts.length + ' verdicts, ' + verdicts.filter(function (v) { return v.relevant; }).length + ' relevant, ' + verdicts.filter(function (v) { return v.relevant && !v.opportunity_id; }).length + ' unattached');\nreturn [{ json: { verdicts: verdicts } }];"
+      }
+    },
+    {
+      "id": "post",
+      "name": "POST verdicts to Worker",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [
+        1540,
+        0
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "https://discovery-api.sethsendom.com/api/changes/verdicts",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Ingest-Secret",
+              "value": "={{ $env.N8N_INGEST_SECRET }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "json",
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json) }}",
+        "options": {
+          "timeout": 120000
+        }
+      },
+      "notes": "The Worker is authoritative: it re-checks that a matched report predates the release, that a matched candidate predates it too and is strong, and that the opportunity exists. It strips or rejects what fails and reports it back."
+    },
+    {
+      "id": "report",
+      "name": "Report what the Worker refused",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1760,
+        0
+      ],
+      "parameters": {
+        "language": "javaScript",
+        "jsCode": "const res = $json || {};\nconst rejected = res.rejected || [];\nconst warnings = res.warnings || [];\nconsole.log('release-mapper: accepted ' + (res.accepted || 0) + ', written ' + (res.written || 0) + ', judged against snapshot ' + (res.judged_against_snapshot_id === null || res.judged_against_snapshot_id === undefined ? 'none' : res.judged_against_snapshot_id));\n// Surfaced, never swallowed: an operator has to be able to see the model misbehaving\n// without reading the database.\nrejected.forEach(function (r) { console.log('release-mapper: REJECTED chg:' + r.pr + ' — ' + r.reason); });\nwarnings.forEach(function (w) { console.log('release-mapper: STRIPPED ' + w); });\nif (res.ok !== true) {\n  throw new Error('release-mapper: the Worker refused the batch — ' + JSON.stringify(res).slice(0, 400));\n}\nreturn [{ json: { accepted: res.accepted || 0, written: res.written || 0, rejected: rejected.length, stripped: warnings.length } }];"
+      }
+    },
+    {
+      "id": "4a097bce-48ad-4ed3-876c-35325e325f99",
+      "name": "Manual run",
+      "type": "n8n-nodes-base.executeWorkflowTrigger",
+      "typeVersion": 1.1,
+      "position": [
+        0,
+        200
+      ],
+      "parameters": {
+        "inputSource": "passthrough"
+      }
+    }
+  ],
+  "connections": {
+    "Weekly cron": {
+      "main": [
+        [
+          {
+            "node": "Get unjudged changes",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Manual run": {
+      "main": [
+        [
+          {
+            "node": "Get unjudged changes",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get unjudged changes": {
+      "main": [
+        [
+          {
+            "node": "Get latest OST",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get latest OST": {
+      "main": [
+        [
+          {
+            "node": "Get signals",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get signals": {
+      "main": [
+        [
+          {
+            "node": "Assemble mapping input",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Assemble mapping input": {
+      "main": [
+        [
+          {
+            "node": "emit_change_verdicts (Anthropic)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "emit_change_verdicts (Anthropic)": {
+      "main": [
+        [
+          {
+            "node": "Extract verdicts",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extract verdicts": {
+      "main": [
+        [
+          {
+            "node": "POST verdicts to Worker",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "POST verdicts to Worker": {
+      "main": [
+        [
+          {
+            "node": "Report what the Worker refused",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Europe/Warsaw",
+    "saveDataSuccessExecution": "all",
+    "saveDataErrorExecution": "all"
+  }
+}
